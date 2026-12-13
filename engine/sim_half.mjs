@@ -75,10 +75,45 @@ const pbp = {}, raw = {}; let caught = null;
 const lineups = {};   // tid -> "pid,pid,pid,pid,pid" -> [seconds, points for, points against]
 const post = globalThis.postMessage;
 globalThis.postMessage = (msg) => { const raw = Array.isArray(msg) && msg[0] === 0 && msg[2]?.[0] === "realtimeUpdate" ? msg[2][3] : null; if (raw?.playByPlay) caught = raw; post(msg); };
+// Lineup orders from owners, in force from game day `from` on. While `start` is healthy he is in the first five and `bench` is the
+// sixth man; while `start` is hurt the engine's own order stands. Only the starting five changes: the engine still shares minutes by player value.
+const ORDERS = GIVEN ? [{ team: "CAM", from: 20, start: "curryst01", bench: "brunsja01" }] : [];
+const setLineups = async (day) => {
+	for (const o of ORDERS.filter((x) => day >= x.from)) {
+		const tid = TEAMS.findIndex((t) => t.abbrev === o.team), t = await idb.cache.teams.get(tid);
+		if (t.keepRosterSorted) { t.keepRosterSorted = false; await idb.cache.teams.put(t); }   // or the engine re-sorts before tip-off
+		await bbgm.team.rosterAutoSort(tid);
+		const ps = (await idb.cache.players.indexGetAll("playersByTid", tid)).sort((x, y) => x.rosterOrder - y.rosterOrder);
+		const ok = (p) => p.injury.gamesRemaining <= t.playThroughInjuries[0];
+		const s = ps.find((p) => p.srID === o.start), b = ps.find((p) => p.srID === o.bench);
+		if (!s || !b || !ok(s)) continue;
+		const five = [s, ...ps.filter((p) => p !== s && p !== b && ok(p))].slice(0, 5).sort((x, y) => x.rosterOrder - y.rosterOrder);
+		const order = [...five, b, ...ps.filter((p) => p !== b && !five.includes(p))];
+		for (const [i, p] of order.entries()) if (p.rosterOrder !== i) { p.rosterOrder = i; await idb.cache.players.put(p); }
+	}
+};
+// Roster moves and playing time from owners, applied once game day `after` is over (so the export of that day already shows them).
+// cut/sign: player ids; sal in $M; yrs counts this season. pt: the engine's playing-time modifier (1 = normal; 0.99 takes Durant from about 21.5 minutes to 20, 0.95 to 17).
+const MOVES = GIVEN ? [
+	{ team: "TOR", after: 20, cut: "ballla01", sign: "clingdo01", sal: 1, yrs: 1 },
+	{ team: "TOR", after: 20, pt: { duranke01: 0.99 } },
+] : [];
+const applyMoves = async (done) => {
+	while (MOVES.length && MOVES[0].after <= done) {
+		const m = MOVES.shift(), tid = TEAMS.findIndex((t) => t.abbrev === m.team);
+		const find = async (id, at) => { const p = (await idb.cache.players.indexGetAll("playersByTid", at)).find((x) => x.srID === id); if (!p) throw new Error(`${m.team} move: ${id} is not on team ${at}`); return p; };
+		if (m.cut) await bbgm.player.release(await find(m.cut, tid), false);   // his salary stays on the team's books, as in any release
+		if (m.sign) { const p = await find(m.sign, -1); await bbgm.player.sign(p, tid, { amount: m.sal * 1000, exp: 2026 + m.yrs }, g.get("phase")); await idb.cache.players.put(p); }
+		for (const [id, v] of Object.entries(m.pt ?? {})) { const p = await find(id, tid); p.ptModifier = v; await idb.cache.players.put(p); }
+		await bbgm.team.rosterAutoSort(tid);
+	}
+};
 let days = 0, n = 0;
 while (g.get("phase") === PHASE.REGULAR_SEASON && n < target) {
+	await applyMoves(days);
 	const today = (await bbgm.season.getSchedule(true)).filter((x) => x.homeTid >= 0);
 	if (!today.length) { await api.playMenu.day(undefined, cond); continue; }
+	await setLineups(days + 1);
 	if (process.env.PBP === "0") { await api.playMenu.day(undefined, cond); n += today.length; days++; continue; }
 	for (const gm of today) {
 		caught = null;
@@ -111,6 +146,7 @@ while (g.get("phase") === PHASE.REGULAR_SEASON && n < target) {
 	}
 	days++;
 }
+await applyMoves(days);
 console.log(`simmed ${days} days, ${n} games with play-by-play`);
 if (process.env.PBP !== "0") { fs.writeFileSync(outFile.replace(/\.json$/, "-pbp.json"), JSON.stringify(pbp)); fs.writeFileSync(outFile.replace(/\.json$/, "-lineups.json"), JSON.stringify(lineups)); if (process.env.RAW) fs.writeFileSync(outFile.replace(/\.json$/, "-raw.json"), JSON.stringify(raw)); }
 await api.main.setLocal(["autoSave", true], cond);
